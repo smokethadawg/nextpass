@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>NextPass</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="manifest" href="/manifest.json" />
+  <style>
+    :root{
+      --bg:#0b0f0a; --text:#b4f7b4; --accent:#55ff55; --muted:#3e5e3e;
+      --warn:#ffd36b; --err:#ff6b6b; --mono: ui-monospace, Menlo, Monaco, Consolas, "Courier New", monospace;
+    }
+    html,body{background:var(--bg);color:var(--text);font-family:var(--mono);margin:0}
+    .wrap{max-width:920px;margin:0 auto;padding:16px}
+    h1{color:var(--accent);margin:0 0 8px 0}
+    .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}
+    select,button{background:#0c140c;color:var(--text);border:1px solid var(--muted);border-radius:6px;padding:8px 12px;font-family:var(--mono)}
+    button.primary{border-color:var(--accent);color:var(--accent)}
+    button[disabled]{opacity:.6;cursor:not-allowed}
+    .panel{border:1px solid var(--muted);border-radius:8px;background:#0c140c;padding:12px;margin-top:8px}
+    .stat{display:inline-block;border:1px solid var(--muted);border-radius:6px;padding:6px 10px;color:#98c798;margin-right:6px}
+    .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:8px;margin-top:8px}
+    .word{border:1px solid var(--muted);border-radius:6px;padding:8px;text-align:center;cursor:pointer;user-select:none}
+    .word:hover{border-color:var(--accent)}
+    #log{min-height:140px;white-space:pre-wrap;border:1px solid var(--muted);border-radius:8px;padding:10px;background:#0c140c;margin-top:8px}
+    .warn{color:var(--warn)} .err{color:var(--err)} .ok{color:var(--accent)}
+    .score{font-weight:600;color:var(--accent)}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>NextPass</h1>
+
+    <div class="panel">
+      <div class="row">
+        <label for="source">Word source:</label>
+        <select id="source">
+          <option value="online" selected>Online (auto)</option>
+          <option value="offline">Offline (bundled)</option>
+        </select>
+
+        <label for="difficulty">Difficulty:</label>
+        <select id="difficulty">
+          <option value="beginner">Beginner</option>
+          <option value="adventurer" selected>Adventurer</option>
+          <option value="extremist">Extremist</option>
+        </select>
+
+        <label for="poolSize">Pool size:</label>
+        <select id="poolSize">
+          <option value="8">8</option>
+          <option value="12" selected>12</option>
+          <option value="18">18</option>
+        </select>
+
+        <label for="wordLen">Word length:</label>
+        <select id="wordLen">
+          <option value="4">4</option>
+          <option value="5" selected>5</option>
+          <option value="6">6</option>
+          <option value="7">7</option>
+        </select>
+      </div>
+
+      <div class="row">
+        <button id="start" class="primary">Start game</button>
+        <button id="reset">Reset</button>
+        <button id="clearScore">Clear score</button>
+      </div>
+
+      <div class="row">
+        <span class="stat">Attempts: <span id="attempts">—</span></span>
+        <span class="stat">Time left: <span id="time">—</span>s</span>
+        <span class="stat">Word length: <span id="len">—</span></span>
+        <span class="stat">Pool: <span id="pool">—</span></span>
+        <span class="stat">Score: <span id="score" class="score">0</span></span>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div id="words" class="grid"></div>
+      <div id="log"></div>
+    </div>
+  </div>
+
+<script>
+/* PWA registration */
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch(()=>{});
+}
+
+/* ===== State ===== */
+const state = {
+  words: [],
+  password: null,
+  attempts: 0,
+  timeLeft: 0,
+  timerId: null,
+  running: false,
+  score: Number(localStorage.getItem('nextpass_score') || 0)
+};
+
+/* ===== Elements ===== */
+const el = {
+  source: document.getElementById('source'),
+  difficulty: document.getElementById('difficulty'),
+  poolSize: document.getElementById('poolSize'),
+  wordLen: document.getElementById('wordLen'),
+  start: document.getElementById('start'),
+  reset: document.getElementById('reset'),
+  clearScore: document.getElementById('clearScore'),
+  attempts: document.getElementById('attempts'),
+  time: document.getElementById('time'),
+  len: document.getElementById('len'),
+  pool: document.getElementById('pool'),
+  words: document.getElementById('words'),
+  log: document.getElementById('log'),
+  score: document.getElementById('score')
+};
+
+/* ===== Helpers ===== */
+function logLine(msg, cls) {
+  const div = document.createElement('div');
+  if (cls) div.className = cls;
+  div.textContent = msg;
+  el.log.appendChild(div);
+  el.log.scrollTop = el.log.scrollHeight;
+}
+function likeness(a,b) {
+  const L = Math.min(a.length,b.length);
+  let c = 0; for (let i=0;i<L;i++) if (a[i]===b[i]) c++; return c;
+}
+function stopTimer() {
+  if (state.timerId) { clearInterval(state.timerId); state.timerId = null; }
+}
+function resetUI() {
+  stopTimer();
+  state.words = [];
+  state.password = null;
+  state.attempts = 0;
+  state.timeLeft = 0;
+  state.running = false;
+  el.words.innerHTML = '';
+  el.log.innerHTML = '';
+  el.attempts.textContent = '—';
+  el.time.textContent = '—';
+  el.len.textContent = '—';
+  el.pool.textContent = '—';
+}
+
+/* ===== Difficulty config ===== */
+function configFromDifficulty(diff) {
+  if (diff === 'beginner') return { tries: 6, seconds: 60 };
+  if (diff === 'extremist') return { tries: 3, seconds: 30 };
+  return { tries: 4, seconds: 45 }; // adventurer
+}
+
+/* ===== Word sourcing ===== */
+async function fetchOnlineWords(targetLen, wantCount) {
+  try {
+    const url = "https://raw.githubusercontent.com/dwyl/english-words/master/words.txt";
+    const resp = await fetch(url, { cache: 'no-store' });
+    if (!resp.ok) throw new Error('fetch failed');
+    const text = await resp.text();
+    const pool = text.split(/\r?\n/)
+      .map(w=>w.trim().toUpperCase())
+      .filter(w => w.length===targetLen && /^[A-Z]+$/.test(w));
+    return pickUnique(pool, wantCount);
+  } catch (e) {
+    return [];
+  }
+}
+async function fetchOfflineWords(targetLen, wantCount) {
+  try {
+    const resp = await fetch(`/words-${targetLen}.txt`, { cache: 'no-store' });
+    if (!resp.ok) throw new Error('offline missing');
+    const text = await resp.text();
+    const pool = text.split(/\r?\n/)
+      .map(w=>w.trim().toUpperCase())
+      .filter(w => w.length===targetLen && /^[A-Z]+$/.test(w));
+    return pickUnique(pool, wantCount);
+  } catch (e) {
+    return [];
+  }
+}
+function pickUnique(pool, wantCount) {
+  const out = [];
+  const used = new Set();
+  const maxPick = Math.min(wantCount, pool.length);
+  while (out.length < maxPick) {
+    const w = pool[Math.floor(Math.random() * pool.length)];
+    if (!used.has(w)) { used.add(w); out.push(w); }
+  }
+  return out;
+}
+
+/* ===== Rendering ===== */
+function renderWords() {
+  el.words.innerHTML = '';
+  state.words.forEach(w => {
+    const d = document.createElement('div');
+    d.className = 'word';
+    d.textContent = w;
+    d.onclick = () => onGuess(w);
+    el.words.appendChild(d);
+  });
+}
+
+/* ===== Game flow ===== */
+async function startGame() {
+  resetUI();
+
+  const diff = el.difficulty.value;
+  const cfg = configFromDifficulty(diff);
+  const wantCount = parseInt(el.poolSize.value, 10);
+  const length = parseInt(el.wordLen.value, 10);
+  const source = el.source.value;
+
+  let words = [];
+  if (source === 'online') {
+    words = await fetchOnlineWords(length, wantCount);
+    if (words.length === 0) {
+      logLine('Online source empty. Falling back to offline.', 'warn');
+      words = await fetchOfflineWords(length, wantCount);
+    }
+  } else {
+    words = await fetchOfflineWords(length, wantCount);
+  }
+
+  if (words.length === 0) {
+    logLine('No words at requested length. Using 5-letter offline fallback.', 'warn');
+    words = await fetchOfflineWords(5, wantCount);
+  }
+
+  state.words = words;
+  state.password = words[Math.floor(Math.random() * words.length)];
+  state.attempts = cfg.tries;
+  state.timeLeft = cfg.seconds;
+  state.running = true;
+
+  el.attempts.textContent = state.attempts;
+  el.time.textContent = state.timeLeft;
+  el.len.textContent = String(length);
+  el.pool.textContent = String(state.words.length);
+  el.score.textContent = String(state.score);
+
+  renderWords();
+  logLine('Game ready. Guess words; likeness shows matches in position.', 'ok');
+  startTimer();
+}
+
+function startTimer() {
+  stopTimer();
+  state.timerId = setInterval(() => {
+    if (!state.running) { stopTimer(); return; }
+    state.timeLeft -= 1;
+    el.time.textContent = state.timeLeft;
+    if (state.timeLeft <= 0) {
+      logLine('ACCESS DENIED — Time expired.', 'err');
+      adjustScore(-1);
+      endGame();
+    }
+  }, 1000);
+}
+
+function onGuess(word) {
+  if (!state.running) return;
+  if (state.attempts <= 0) {
+    logLine('No attempts left.', 'warn');
+    return;
+  }
+  state.attempts -= 1;
+  el.attempts.textContent = state.attempts;
+
+  const score = likeness(word, state.password);
+  alert('Guess: ' + word + '\nLikeness = ' + score);
+  logLine('Guessed "'+word+'" — likeness '+score, 'ok');
+
+  if (score === word.length) {
+    logLine('ACCESS GRANTED — Password: "'+word+'".', 'ok');
+    adjustScore(1);
+    endGame();
+    return;
+  }
+  if (state.attempts <= 0) {
+    logLine('ACCESS DENIED — Out of attempts.', 'err');
+    adjustScore(-1);
+    endGame();
+  }
+}
+
+function adjustScore(delta) {
+  state.score += delta;
+  el.score.textContent = String(state.score);
+  localStorage.setItem('nextpass_score', String(state.score));
+}
+
+function endGame() {
+  state.running = false;
+  stopTimer();
+}
+
+/* ===== Reset & clear score ===== */
+function resetGame() {
+  resetUI();
+  logLine('Terminal reset.', 'warn');
+}
+function clearScore() {
+  state.score = 0;
+  el.score.textContent = '0';
+  localStorage.setItem('nextpass_score', '0');
+  logLine('Score cleared.', 'warn');
+}
+
+/* ===== Events ===== */
+el.start.addEventListener('click', startGame);
+el.reset.addEventListener('click', resetGame);
+el.clearScore.addEventListener('click', clearScore);
+
+/* Initial tip */
+logLine('Pick source, difficulty, pool size, word length. Press Start. Install via browser menu to make it an app.', 'warn');
+</script>
+</body>
+</html>
